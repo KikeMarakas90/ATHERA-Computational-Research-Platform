@@ -1,0 +1,29 @@
+kind = "web"
+previewPath = "/"
+title = "AEDRON–ATHERA Computational Research Platform"
+version = "1.0.0"
+id = "artifacts/dashboard"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 23183
+
+[services.development]
+run = "streamlit run /home/runner/workspace/artifacts/dashboard/main.py --server.port 23183 --server.headless true --server.address 0.0.0.0"
+
+[services.production]
+
+[services.production.run]
+args = ["streamlit", "run", "/home/runner/workspace/artifacts/dashboard/main.py", "--server.port", "23183", "--server.headless", "true", "--server.address", "0.0.0.0"]
+
+[services.production.run.env]
+PORT = "23183"
+
+[services.env]
+PORT = "23183"
