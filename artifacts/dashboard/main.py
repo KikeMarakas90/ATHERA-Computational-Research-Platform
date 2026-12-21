@@ -1,9 +1,53 @@
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import streamlit as st
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import numpy as np
 from matplotlib.collections import LineCollection
 from engine.core import AtheraEngine
+
+
+SWEEP_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sensitivity")
+
+
+def render_figure(fig, enabled=True):
+    """Render a Matplotlib figure and release it even if rendering fails."""
+    try:
+        if enabled:
+            st.pyplot(fig)
+    finally:
+        plt.close(fig)
+
+
+@st.fragment(run_every="1s")
+def poll_sweep_progress():
+    future = st.session_state.get("sweep_future")
+    if future is None:
+        return
+    if future.done():
+        try:
+            st.session_state.sweep_results = future.result()
+            st.session_state.sweep_results_key = st.session_state.sweep_job_key
+            st.session_state.sweep_error = None
+        except Exception as exc:
+            st.session_state.sweep_error = str(exc)
+            st.session_state.sweep_error_key = st.session_state.sweep_job_key
+        st.session_state.sweep_future = None
+        st.rerun()
+
+    progress = st.session_state.sweep_progress
+    completed = progress["completed"]
+    total = progress["total"]
+    st.progress(completed / total)
+    current = progress.get("current")
+    if current is not None:
+        st.caption(
+            f"Sensitivity sweep: {completed} of {total} parameter values complete; "
+            f"working on point {current}."
+        )
+    else:
+        st.caption(f"Sensitivity sweep: {completed} of {total} parameter values complete.")
 
 
 # ── Cached simulation runners ─────────────────────────────────────────────────
@@ -60,57 +104,76 @@ SWEEP_PARAMS = {
 }
 
 
-@st.cache_data
+@lru_cache(maxsize=128)
+def run_sensitivity_point(
+    param_key, val,
+    alpha_base, gamma, k, H_min, H_max,
+    scenario_mode, T, n_runs_per_point,
+    enable_fatigue, enable_memory, enable_hysteresis, base_seed,
+):
+    a = val if param_key == "α" else alpha_base
+    g = val if param_key == "γ" else gamma
+    kk = val if param_key == "k" else k
+    hmin = val if param_key == "H_min" else H_min
+    hmax = val if param_key == "H_max" else H_max
+
+    # Guard: H_min must be < H_max.
+    if hmin >= hmax:
+        hmin = max(0.0, hmax - 0.01)
+
+    collapse_onsets = []
+    for i in range(n_runs_per_point):
+        eng = AtheraEngine(
+            alpha_base=a, gamma=g, k=kk,
+            H_min=hmin, H_max=hmax,
+            seed=base_seed + i,
+        )
+        collapsed_at = None
+        for t in range(T):
+            P = eng.generate_pressure(t, mode=scenario_mode)
+            state = eng.compute_step(
+                P,
+                enable_fatigue=enable_fatigue,
+                enable_memory=enable_memory,
+                enable_hysteresis=enable_hysteresis,
+            )
+            if collapsed_at is None and state["regime"] == "COLLAPSED":
+                collapsed_at = t
+        collapse_onsets.append(collapsed_at)
+
+    n_col = sum(o is not None for o in collapse_onsets)
+    valid = [o for o in collapse_onsets if o is not None]
+    survival = [
+        sum(1 for o in collapse_onsets if o is None or o > t) / n_runs_per_point
+        for t in range(T)
+    ]
+    return {
+        "val": float(val),
+        "collapse_prob": n_col / n_runs_per_point,
+        "median_onset": float(np.median(valid)) if valid else None,
+        "survival": survival,
+    }
+
+
 def run_sensitivity_sweep(
     param_key, param_values_tuple,
     alpha_base, gamma, k, H_min, H_max,
     scenario_mode, T, n_runs_per_point,
     enable_fatigue, enable_memory, enable_hysteresis, base_seed,
+    progress_callback=None,
 ):
     sweep_results = []
-    for val in param_values_tuple:
-        a   = val if param_key == "α"     else alpha_base
-        g   = val if param_key == "γ"     else gamma
-        kk  = val if param_key == "k"     else k
-        hmin = val if param_key == "H_min" else H_min
-        hmax = val if param_key == "H_max" else H_max
-
-        # Guard: H_min must be < H_max
-        if hmin >= hmax:
-            hmin = max(0.0, hmax - 0.01)
-
-        collapse_onsets = []
-        for i in range(n_runs_per_point):
-            eng = AtheraEngine(
-                alpha_base=a, gamma=g, k=kk,
-                H_min=hmin, H_max=hmax,
-                seed=base_seed + i,
-            )
-            collapsed_at = None
-            for t in range(T):
-                P = eng.generate_pressure(t, mode=scenario_mode)
-                state = eng.compute_step(
-                    P,
-                    enable_fatigue=enable_fatigue,
-                    enable_memory=enable_memory,
-                    enable_hysteresis=enable_hysteresis,
-                )
-                if collapsed_at is None and state["regime"] == "COLLAPSED":
-                    collapsed_at = t
-            collapse_onsets.append(collapsed_at)
-
-        n_col   = sum(o is not None for o in collapse_onsets)
-        valid   = [o for o in collapse_onsets if o is not None]
-        survival = [
-            sum(1 for o in collapse_onsets if o is None or o > t) / n_runs_per_point
-            for t in range(T)
-        ]
-        sweep_results.append({
-            "val":           float(val),
-            "collapse_prob": n_col / n_runs_per_point,
-            "median_onset":  float(np.median(valid)) if valid else None,
-            "survival":      survival,
-        })
+    for index, value in enumerate(param_values_tuple, start=1):
+        if progress_callback:
+            progress_callback(index - 1, len(param_values_tuple), index)
+        sweep_results.append(run_sensitivity_point(
+            param_key, value,
+            alpha_base, gamma, k, H_min, H_max,
+            scenario_mode, T, n_runs_per_point,
+            enable_fatigue, enable_memory, enable_hysteresis, base_seed,
+        ))
+        if progress_callback:
+            progress_callback(index, len(param_values_tuple), None)
     return sweep_results
 
 
@@ -118,8 +181,57 @@ def run_sensitivity_sweep(
 
 st.set_page_config(page_title="AEDRON–ATHERA Research Platform", layout="wide")
 
+EXPERIMENT_PRESETS = {
+    "exp-01": {"structural_resilience": 0.80},
+    "exp-02": {"alpha_base": 0.18},
+    "exp-03": {"gamma": 0.28, "scenario_mode": "Volatile (Sine + Noise)"},
+    "exp-04": {"enable_fatigue": False},
+    "exp-05": {"scenario_mode": "Shock Event"},
+    "exp-06": {"h_max": 2.25},
+    "exp-07": {"enable_hysteresis": False},
+    "exp-08": {"mc_run_count": 200},
+    "exp-09": {
+        "scenario_mode": "Crisis Wave",
+        "sweep_parameter": "k — Structural Resilience",
+    },
+}
+
+DEFAULT_WIDGET_STATE = {
+    "alpha_base": 0.08,
+    "gamma": 0.12,
+    "structural_resilience": 0.5,
+    "h_max": 1.50,
+    "h_min": 0.01,
+    "enable_fatigue": True,
+    "enable_memory": True,
+    "enable_hysteresis": True,
+    "scenario_mode": "Volatile (Sine + Noise)",
+    "time_horizon": 200,
+    "mc_run_count": 100,
+    "sweep_parameter": "α — Base Coherence",
+    "sweep_grid_points": 10,
+    "sweep_runs_per_point": 50,
+}
+for state_key, state_value in DEFAULT_WIDGET_STATE.items():
+    st.session_state.setdefault(state_key, state_value)
+
+preset_id = st.query_params.get("preset")
+if preset_id in EXPERIMENT_PRESETS:
+    for state_key, state_value in EXPERIMENT_PRESETS[preset_id].items():
+        st.session_state[state_key] = state_value
+    del st.query_params["preset"]
+
 st.title("🛡️ AEDRON–ATHERA Computational Research Platform")
+if preset_id in EXPERIMENT_PRESETS:
+    st.info(
+        f"Experiment {preset_id.removeprefix('exp-')} preset loaded. "
+        "Review the sidebar settings, then open the relevant analysis tab."
+    )
 st.subheader("Interactive Laboratory for Organizational Dynamics")
+st.caption(
+    "Read the [public research guide, experiment ideas, and model reference](/) "
+    "for a crawlable overview of the platform."
+)
 
 st.markdown("""
 Explore how coherence, entropy, structural resilience, fatigue, recovery dynamics, and adaptive
@@ -144,34 +256,36 @@ tab_guide, tab_sim, tab_mc, tab_sens, tab_model = st.tabs([
     "🎲 Monte Carlo",
     "📊 Sensitivity",
     "🧬 Model Reference",
-])
+], on_change="rerun")
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
 st.sidebar.header("System Parameters")
 
-alpha_base = st.sidebar.slider("Base Coherence (α) — Damping Capacity",        0.01, 0.30, 0.08)
-gamma      = st.sidebar.slider("Innovation Capacity (γ) — Adaptive Openness",  0.01, 0.40, 0.12)
-k          = st.sidebar.slider("Structural Resilience (k) — Critical Threshold", 0.1, 1.0, 0.5)
+alpha_base = st.sidebar.slider("Base Coherence (α) — Damping Capacity",        0.01, 0.30, key="alpha_base")
+gamma      = st.sidebar.slider("Innovation Capacity (γ) — Adaptive Openness",  0.01, 0.40, key="gamma")
+k          = st.sidebar.slider("Structural Resilience (k) — Critical Threshold", 0.1, 1.0, key="structural_resilience")
 
 H_max = st.sidebar.slider(
     "Entropy Ceiling (H_max) — Maximum Saturation",
-    0.80, 3.00, value=1.50, step=0.05,
+    0.80, 3.00, step=0.05,
     help="Maximum entropy the system can reach before saturation.",
+    key="h_max",
 )
 
 H_min = st.sidebar.slider(
     "Entropy Floor (H_min) — Irreducible Disorder",
-    0.00, 0.10, value=0.01, step=0.005,
+    0.00, 0.10, step=0.005,
     help="Minimum entropy floor. Reflects irreducible organisational disorder "
          "even under ideal conditions. Symmetric with basal_entropy.",
+    key="h_min",
 )
 
 st.sidebar.header("Dynamic Effects")
 
-enable_fatigue    = st.sidebar.checkbox("Enable fatigue accumulation",       value=True)
-enable_memory     = st.sidebar.checkbox("Enable delayed feedback / memory",  value=True)
-enable_hysteresis = st.sidebar.checkbox("Enable hysteresis",                 value=True)
+enable_fatigue    = st.sidebar.checkbox("Enable fatigue accumulation", key="enable_fatigue")
+enable_memory     = st.sidebar.checkbox("Enable delayed feedback / memory", key="enable_memory")
+enable_hysteresis = st.sidebar.checkbox("Enable hysteresis", key="enable_hysteresis")
 
 seed = st.sidebar.number_input("Random Seed", min_value=0, max_value=999999, value=42, step=1)
 
@@ -188,55 +302,78 @@ scenario_mode = st.sidebar.selectbox(
         "Regulatory Disruption",
         "Recovery Cycle",
     ],
+    key="scenario_mode",
 )
 
-T = st.sidebar.slider("Time Horizon (T)", 50, 500, 200)
+T = st.sidebar.slider("Time Horizon (T)", 50, 500, key="time_horizon")
 
 # ── Single-run simulation ─────────────────────────────────────────────────────
 
-engine = AtheraEngine(
-    alpha_base=alpha_base,
-    gamma=gamma,
-    k=k,
-    H_min=H_min,
-    H_max=H_max,
-    seed=int(seed),
-)
-
-(H_hist, Phi_hist, P_hist, breaks,
- alpha_eff_hist, stress_load_hist, threshold_hist,
- entropy_generation_hist, coherence_recovery_hist,
- fatigue_hist, adaptive_capacity_hist,
- resilience_margin_hist, recovery_velocity_hist,
- regime_hist, delayed_pressure_hist, delayed_entropy_hist,
- saturation_events, hysteresis_hist) = ([] for _ in range(18))
-
-for t in range(T):
-    P     = engine.generate_pressure(t, mode=scenario_mode)
-    state = engine.compute_step(
-        P,
-        enable_fatigue=enable_fatigue,
-        enable_memory=enable_memory,
-        enable_hysteresis=enable_hysteresis,
+@st.cache_data(show_spinner=False, max_entries=32)
+def run_single_simulation(
+    alpha_base, gamma, k, H_min, H_max, scenario_mode, T, seed,
+    enable_fatigue, enable_memory, enable_hysteresis,
+):
+    engine = AtheraEngine(
+        alpha_base=alpha_base,
+        gamma=gamma,
+        k=k,
+        H_min=H_min,
+        H_max=H_max,
+        seed=int(seed),
     )
-    H_hist.append(state["H"])
-    Phi_hist.append(state["Phi_s"])
-    P_hist.append(state["P"])
-    breaks.append(state["rupture"])
-    alpha_eff_hist.append(state["alpha_eff"])
-    stress_load_hist.append(state["stress_load"])
-    threshold_hist.append(state["resilience_threshold"])
-    entropy_generation_hist.append(state["entropy_generation"])
-    coherence_recovery_hist.append(state["coherence_recovery"])
-    fatigue_hist.append(state["fatigue"])
-    adaptive_capacity_hist.append(state["adaptive_capacity"])
-    resilience_margin_hist.append(state["resilience_margin"])
-    recovery_velocity_hist.append(state["recovery_velocity"])
-    regime_hist.append(state["regime"])
-    delayed_pressure_hist.append(state["delayed_pressure"])
-    delayed_entropy_hist.append(state["delayed_entropy"])
-    saturation_events.append(state["saturation_reached"])
-    hysteresis_hist.append(state["hysteresis_accumulator"])
+
+    histories = [[] for _ in range(18)]
+    for t in range(T):
+        pressure = engine.generate_pressure(t, mode=scenario_mode)
+        state = engine.compute_step(
+            pressure,
+            enable_fatigue=enable_fatigue,
+            enable_memory=enable_memory,
+            enable_hysteresis=enable_hysteresis,
+        )
+        values = (
+            state["H"], state["Phi_s"], state["P"], state["rupture"],
+            state["alpha_eff"], state["stress_load"],
+            state["resilience_threshold"], state["entropy_generation"],
+            state["coherence_recovery"], state["fatigue"],
+            state["adaptive_capacity"], state["resilience_margin"],
+            state["recovery_velocity"], state["regime"],
+            state["delayed_pressure"], state["delayed_entropy"],
+            state["saturation_reached"], state["hysteresis_accumulator"],
+        )
+        for history, value in zip(histories, values):
+            history.append(value)
+    return tuple(histories)
+
+
+if tab_sim.open:
+    (H_hist, Phi_hist, P_hist, breaks,
+     alpha_eff_hist, stress_load_hist, threshold_hist,
+     entropy_generation_hist, coherence_recovery_hist,
+     fatigue_hist, adaptive_capacity_hist,
+     resilience_margin_hist, recovery_velocity_hist,
+     regime_hist, delayed_pressure_hist, delayed_entropy_hist,
+     saturation_events, hysteresis_hist) = run_single_simulation(
+        alpha_base, gamma, k, H_min, H_max, scenario_mode, T, int(seed),
+        enable_fatigue, enable_memory, enable_hysteresis,
+    )
+else:
+    # Hidden tabs are rendered by Streamlit too; provide inert series so their
+    # layout code stays safe without running the simulation or rendering charts.
+    (H_hist, Phi_hist, P_hist, breaks,
+     alpha_eff_hist, stress_load_hist, threshold_hist,
+     entropy_generation_hist, coherence_recovery_hist,
+     fatigue_hist, adaptive_capacity_hist,
+     resilience_margin_hist, recovery_velocity_hist,
+     regime_hist, delayed_pressure_hist, delayed_entropy_hist,
+     saturation_events, hysteresis_hist) = (
+        [0.1] * T, [1.0] * T, [0.0] * T, [False] * T,
+        [alpha_base] * T, [0.0] * T, [k] * T,
+        [0.0] * T, [0.0] * T, [0.0] * T, [0.0] * T,
+        [k] * T, [0.0] * T, ["STABLE"] * T, [0.0] * T,
+        [0.0] * T, [False] * T, [0.0] * T,
+    )
 
 
 # ── Shared annotation helpers ─────────────────────────────────────────────────
@@ -381,7 +518,7 @@ with tab_sim:
     ax2.set_xlabel("Time (t)")
     ax2.legend(loc="upper left", fontsize=8)
     ax2.grid(True, alpha=0.3)
-    st.pyplot(fig)
+    render_figure(fig, enabled=tab_sim.open)
 
     # Chart 2: Rupture Condition
     st.markdown("## Stress Load vs Resilience Threshold")
@@ -400,7 +537,7 @@ with tab_sim:
     ax4.set_ylabel("Systemic Load")
     ax4.legend(loc="upper left", fontsize=8)
     ax4.grid(True, alpha=0.3)
-    st.pyplot(fig3)
+    render_figure(fig3, enabled=tab_sim.open)
 
     # Chart 3: Resilience Margin
     st.markdown("## Resilience Margin and Recovery Velocity")
@@ -433,7 +570,7 @@ with tab_sim:
     lines2, labels2 = ax6b.get_legend_handles_labels()
     ax6.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize=8)
     ax6.grid(True, alpha=0.3)
-    st.pyplot(fig5)
+    render_figure(fig5, enabled=tab_sim.open)
 
     # Chart 4: Phase Space
     st.markdown("## Phase Space — Entropy (H) vs Identity Rigidity (Φ_s)")
@@ -473,7 +610,7 @@ with tab_sim:
     ax3.set_title("Phase Space Trajectory")
     ax3.legend(loc="upper right", fontsize=8)
     ax3.grid(True, alpha=0.3)
-    st.pyplot(fig2)
+    render_figure(fig2, enabled=tab_sim.open)
 
     # Chart 5: Flow Diagnostics
     st.markdown("## Flow Diagnostics")
@@ -498,7 +635,7 @@ with tab_sim:
     ax5.set_ylabel("Flow Magnitude")
     ax5.legend(loc="upper left", fontsize=8)
     ax5.grid(True, alpha=0.3)
-    st.pyplot(fig4)
+    render_figure(fig4, enabled=tab_sim.open)
 
     # Chart 6: Regime Timeline
     st.markdown("## Regime Timeline")
@@ -516,7 +653,7 @@ with tab_sim:
     ax7.grid(True, alpha=0.3)
     ax7.legend(handles=[mpatches.Patch(color="red", alpha=0.25, label="Collapsed period")],
                loc="upper right", fontsize=8)
-    st.pyplot(fig6)
+    render_figure(fig6, enabled=tab_sim.open)
 
 
 # ── Tab 3: Monte Carlo ────────────────────────────────────────────────────────
@@ -529,14 +666,24 @@ with tab_mc:
     make statistically defensible claims about how the system behaves under a given configuration.
     """)
 
-    n_runs = st.slider("Number of runs (N)", min_value=10, max_value=500, value=100, step=10)
+    n_runs = st.slider(
+        "Number of runs (N)", min_value=10, max_value=500, step=10,
+        key="mc_run_count",
+    )
 
-    with st.spinner(f"Running {n_runs} simulations…"):
-        mc = run_monte_carlo(
-            alpha_base, gamma, k, H_min, H_max,
-            scenario_mode, T, n_runs,
-            enable_fatigue, enable_memory, enable_hysteresis, int(seed),
-        )
+    if tab_mc.open:
+        with st.spinner(f"Running {n_runs} simulations…"):
+            mc = run_monte_carlo(
+                alpha_base, gamma, k, H_min, H_max,
+                scenario_mode, T, n_runs,
+                enable_fatigue, enable_memory, enable_hysteresis, int(seed),
+            )
+    else:
+        mc = {
+            "H_traces": np.zeros((n_runs, T)),
+            "regime_traces": [["STABLE"] * T for _ in range(n_runs)],
+            "collapse_onsets": [None] * n_runs,
+        }
 
     H_traces        = mc["H_traces"]
     regime_traces   = mc["regime_traces"]
@@ -569,47 +716,49 @@ with tab_mc:
         sum(1 for o in collapse_onsets if o is None or o > t) / n_runs
         for t in range(T)
     ]
-    fig_mc1, ax_mc1 = plt.subplots(figsize=(11, 3.5))
-    ax_mc1.plot(t_range, survival, linewidth=2.0, color="steelblue", label="Survival probability")
-    ax_mc1.fill_between(t_range, survival, alpha=0.12, color="steelblue")
-    ax_mc1.axhline(0.5, linestyle="--", color="gray", alpha=0.5, label="50 % threshold")
-    if median_onset is not None:
-        ax_mc1.axvline(median_onset, color="crimson", linestyle="--", linewidth=1.2,
-                       label=f"Median onset t = {median_onset}")
-    ax_mc1.set_ylim(0, 1.05)
-    ax_mc1.set_xlabel("Time (t)")
-    ax_mc1.set_ylabel("Fraction surviving")
-    ax_mc1.set_title("Survival Curve")
-    ax_mc1.legend(fontsize=8)
-    ax_mc1.grid(True, alpha=0.3)
-    st.pyplot(fig_mc1)
+    if tab_mc.open:
+        fig_mc1, ax_mc1 = plt.subplots(figsize=(11, 3.5))
+        ax_mc1.plot(t_range, survival, linewidth=2.0, color="steelblue", label="Survival probability")
+        ax_mc1.fill_between(t_range, survival, alpha=0.12, color="steelblue")
+        ax_mc1.axhline(0.5, linestyle="--", color="gray", alpha=0.5, label="50 % threshold")
+        if median_onset is not None:
+            ax_mc1.axvline(median_onset, color="crimson", linestyle="--", linewidth=1.2,
+                           label=f"Median onset t = {median_onset}")
+        ax_mc1.set_ylim(0, 1.05)
+        ax_mc1.set_xlabel("Time (t)")
+        ax_mc1.set_ylabel("Fraction surviving")
+        ax_mc1.set_title("Survival Curve")
+        ax_mc1.legend(fontsize=8)
+        ax_mc1.grid(True, alpha=0.3)
+        render_figure(fig_mc1)
 
     # MC Chart 2: Entropy Envelope
     st.markdown("### Entropy Envelope across all runs")
     st.caption("Shaded bands show the 5th–95th percentile and IQR of entropy across all runs.")
-    H_p5  = np.percentile(H_traces, 5,  axis=0)
-    H_p25 = np.percentile(H_traces, 25, axis=0)
-    H_p50 = np.percentile(H_traces, 50, axis=0)
-    H_p75 = np.percentile(H_traces, 75, axis=0)
-    H_p95 = np.percentile(H_traces, 95, axis=0)
+    if tab_mc.open:
+        H_p5  = np.percentile(H_traces, 5,  axis=0)
+        H_p25 = np.percentile(H_traces, 25, axis=0)
+        H_p50 = np.percentile(H_traces, 50, axis=0)
+        H_p75 = np.percentile(H_traces, 75, axis=0)
+        H_p95 = np.percentile(H_traces, 95, axis=0)
 
-    fig_mc2, ax_mc2 = plt.subplots(figsize=(11, 3.5))
-    ax_mc2.fill_between(t_range, H_p5,  H_p95, alpha=0.15, label="5th – 95th pct")
-    ax_mc2.fill_between(t_range, H_p25, H_p75, alpha=0.30, label="IQR (25th – 75th)")
-    ax_mc2.plot(t_range, H_p50, linewidth=2.0, label="Median H")
-    ax_mc2.axhline(H_max, color="red", linestyle=":", linewidth=1.0, alpha=0.6,
-                   label=f"H_max = {H_max:.2f}")
-    ax_mc2.axhline(H_min, color="steelblue", linestyle=":", linewidth=1.0, alpha=0.6,
-                   label=f"H_min = {H_min:.3f}")
-    if median_onset is not None:
-        ax_mc2.axvline(median_onset, color="crimson", linestyle="--", linewidth=1.2,
-                       alpha=0.7, label=f"Median onset t = {median_onset}")
-    ax_mc2.set_xlabel("Time (t)")
-    ax_mc2.set_ylabel("Entropy H")
-    ax_mc2.set_title("Entropy Distribution Across Runs")
-    ax_mc2.legend(fontsize=8)
-    ax_mc2.grid(True, alpha=0.3)
-    st.pyplot(fig_mc2)
+        fig_mc2, ax_mc2 = plt.subplots(figsize=(11, 3.5))
+        ax_mc2.fill_between(t_range, H_p5,  H_p95, alpha=0.15, label="5th – 95th pct")
+        ax_mc2.fill_between(t_range, H_p25, H_p75, alpha=0.30, label="IQR (25th – 75th)")
+        ax_mc2.plot(t_range, H_p50, linewidth=2.0, label="Median H")
+        ax_mc2.axhline(H_max, color="red", linestyle=":", linewidth=1.0, alpha=0.6,
+                       label=f"H_max = {H_max:.2f}")
+        ax_mc2.axhline(H_min, color="steelblue", linestyle=":", linewidth=1.0, alpha=0.6,
+                       label=f"H_min = {H_min:.3f}")
+        if median_onset is not None:
+            ax_mc2.axvline(median_onset, color="crimson", linestyle="--", linewidth=1.2,
+                           alpha=0.7, label=f"Median onset t = {median_onset}")
+        ax_mc2.set_xlabel("Time (t)")
+        ax_mc2.set_ylabel("Entropy H")
+        ax_mc2.set_title("Entropy Distribution Across Runs")
+        ax_mc2.legend(fontsize=8)
+        ax_mc2.grid(True, alpha=0.3)
+        render_figure(fig_mc2)
 
     # MC Chart 3: Regime Distribution
     st.markdown("### Regime Distribution Over Time")
@@ -619,29 +768,30 @@ with tab_mc:
         "COLLAPSED":  "#8B0000", "FRACTURING": "#D32F2F", "CRITICAL":  "#FF8C00",
         "ADAPTIVE":   "#1976D2", "RECOVERY":   "#388E3C", "STABLE":    "#43A047",
     }
-    regime_fracs = {r: [] for r in REGIME_ORDER}
-    for t in range(T):
-        tick_regimes = [regime_traces[i][t] for i in range(n_runs)]
-        for r in REGIME_ORDER:
-            regime_fracs[r].append(tick_regimes.count(r) / n_runs)
+    if tab_mc.open:
+        regime_fracs = {r: [] for r in REGIME_ORDER}
+        for t in range(T):
+            tick_regimes = [regime_traces[i][t] for i in range(n_runs)]
+            for r in REGIME_ORDER:
+                regime_fracs[r].append(tick_regimes.count(r) / n_runs)
 
-    fig_mc3, ax_mc3 = plt.subplots(figsize=(11, 3.5))
-    bottom = np.zeros(T)
-    for r in reversed(REGIME_ORDER):
-        vals_r = np.array(regime_fracs[r])
-        ax_mc3.fill_between(t_range, bottom, bottom + vals_r,
-                            label=r, color=REGIME_COLORS[r], alpha=0.85)
-        bottom += vals_r
-    ax_mc3.set_ylim(0, 1.0)
-    ax_mc3.set_xlabel("Time (t)")
-    ax_mc3.set_ylabel("Fraction of runs")
-    ax_mc3.set_title("Regime Distribution Across Runs")
-    ax_mc3.legend(loc="upper left", fontsize=8, ncol=3)
-    ax_mc3.grid(True, alpha=0.2)
-    st.pyplot(fig_mc3)
+        fig_mc3, ax_mc3 = plt.subplots(figsize=(11, 3.5))
+        bottom = np.zeros(T)
+        for r in reversed(REGIME_ORDER):
+            vals_r = np.array(regime_fracs[r])
+            ax_mc3.fill_between(t_range, bottom, bottom + vals_r,
+                                label=r, color=REGIME_COLORS[r], alpha=0.85)
+            bottom += vals_r
+        ax_mc3.set_ylim(0, 1.0)
+        ax_mc3.set_xlabel("Time (t)")
+        ax_mc3.set_ylabel("Fraction of runs")
+        ax_mc3.set_title("Regime Distribution Across Runs")
+        ax_mc3.legend(loc="upper left", fontsize=8, ncol=3)
+        ax_mc3.grid(True, alpha=0.2)
+        render_figure(fig_mc3)
 
     # MC Chart 4: Collapse Onset Histogram
-    if valid_onsets:
+    if tab_mc.open and valid_onsets:
         st.markdown("### Collapse Onset Distribution")
         st.caption("When do runs collapse? Spread of first-collapse ticks.")
         fig_mc4, ax_mc4 = plt.subplots(figsize=(9, 3))
@@ -654,8 +804,8 @@ with tab_mc:
         ax_mc4.set_title("Distribution of Collapse Onset Times")
         ax_mc4.legend(fontsize=8)
         ax_mc4.grid(True, alpha=0.3)
-        st.pyplot(fig_mc4)
-    else:
+        render_figure(fig_mc4)
+    elif tab_mc.open:
         st.success(f"✅ No collapses detected across all {n_runs} runs under the current configuration.")
 
 
@@ -672,92 +822,140 @@ with tab_sens:
 
     s_col1, s_col2, s_col3 = st.columns(3)
     with s_col1:
-        sweep_label = st.selectbox("Parameter to sweep", list(SWEEP_PARAMS.keys()))
+        sweep_label = st.selectbox(
+            "Parameter to sweep", list(SWEEP_PARAMS.keys()), key="sweep_parameter"
+        )
     with s_col2:
-        n_grid = st.slider("Grid points", min_value=5, max_value=20, value=10)
+        n_grid = st.slider("Grid points", min_value=5, max_value=20, key="sweep_grid_points")
     with s_col3:
         n_runs_sweep = st.slider("Runs per grid point", min_value=10, max_value=200,
-                                 value=50, step=10)
+                                 step=10, key="sweep_runs_per_point")
 
     sp = SWEEP_PARAMS[sweep_label]
     param_values = tuple(np.linspace(sp["min"], sp["max"], n_grid).tolist())
 
-    with st.spinner(f"Sweeping {sweep_label} across {n_grid} points × {n_runs_sweep} runs…"):
-        sweep = run_sensitivity_sweep(
-            sp["key"], param_values,
-            alpha_base, gamma, k, H_min, H_max,
-            scenario_mode, T, n_runs_sweep,
-            enable_fatigue, enable_memory, enable_hysteresis, int(seed),
+    sweep = None
+    if tab_sens.open:
+        sweep_key = (
+            sp["key"], param_values, alpha_base, gamma, k, H_min, H_max,
+            scenario_mode, T, n_runs_sweep, enable_fatigue, enable_memory,
+            enable_hysteresis, int(seed),
         )
+        active_future = st.session_state.get("sweep_future")
+        active_job_key = st.session_state.get("sweep_job_key")
 
-    vals          = [r["val"]           for r in sweep]
-    col_probs     = [r["collapse_prob"]  for r in sweep]
-    med_onsets    = [r["median_onset"]   for r in sweep]
-    survival_grid = [r["survival"]       for r in sweep]
+        if st.session_state.get("sweep_results_key") == sweep_key:
+            sweep = st.session_state.sweep_results
+        elif active_future is not None:
+            if active_job_key == sweep_key:
+                st.info(
+                    f"Sweeping {sweep_label} across {n_grid} points × "
+                    f"{n_runs_sweep} runs in the background."
+                )
+                poll_sweep_progress()
+            else:
+                st.info("The previous sensitivity sweep is finishing before this configuration starts.")
+                poll_sweep_progress()
+        elif st.session_state.get("sweep_error_key") == sweep_key:
+            st.error(f"Sensitivity sweep failed: {st.session_state.sweep_error}")
+            if st.button("Retry sensitivity sweep"):
+                st.session_state.sweep_error = None
+                st.session_state.sweep_error_key = None
+                st.rerun()
+        else:
+            if st.button("Run sensitivity sweep", type="primary", key="run_sensitivity_sweep"):
+                progress = {"completed": 0, "total": len(param_values), "current": None}
 
-    # Sensitivity Chart 1: Collapse Probability
-    st.markdown("### Collapse Probability vs Parameter Value")
-    st.caption("Each point is the fraction of runs that collapsed at that parameter value.")
-    fig_s1, ax_s1 = plt.subplots(figsize=(10, 4))
-    ax_s1.plot(vals, col_probs, marker="o", linewidth=2, markersize=6, color="crimson")
-    ax_s1.fill_between(vals, col_probs, alpha=0.12, color="crimson")
-    current_val = {"α": alpha_base, "γ": gamma, "k": k,
-                   "H_max": H_max, "H_min": H_min}[sp["key"]]
-    ax_s1.axvline(current_val, linestyle="--", color="steelblue", linewidth=1.2,
-                  label=f"Current value: {current_val:.3f}")
-    ax_s1.set_ylim(0, 1.05)
-    ax_s1.set_xlabel(sweep_label)
-    ax_s1.set_ylabel("Collapse Probability")
-    ax_s1.set_title(f"Collapse Probability vs {sweep_label}")
-    ax_s1.legend(fontsize=8)
-    ax_s1.grid(True, alpha=0.3)
-    st.pyplot(fig_s1)
+                def report_progress(completed, total, current):
+                    progress["completed"] = completed
+                    progress["total"] = total
+                    progress["current"] = current
 
-    # Sensitivity Chart 2: Median Onset
-    valid_onset_pairs = [(v, o) for v, o in zip(vals, med_onsets) if o is not None]
-    if valid_onset_pairs:
-        st.markdown("### Median Collapse Onset vs Parameter Value")
-        st.caption("Later is more resilient. Missing points indicate no collapses at that value.")
-        ov, oo = zip(*valid_onset_pairs)
-        fig_s2, ax_s2 = plt.subplots(figsize=(10, 3.5))
-        ax_s2.plot(ov, oo, marker="s", linewidth=2, markersize=6, color="darkorange")
-        ax_s2.axvline(current_val, linestyle="--", color="steelblue", linewidth=1.2,
+                st.session_state.sweep_progress = progress
+                st.session_state.sweep_job_key = sweep_key
+                st.session_state.sweep_future = SWEEP_EXECUTOR.submit(
+                    run_sensitivity_sweep,
+                    sp["key"], param_values,
+                    alpha_base, gamma, k, H_min, H_max,
+                    scenario_mode, T, n_runs_sweep,
+                    enable_fatigue, enable_memory, enable_hysteresis, int(seed),
+                    report_progress,
+                )
+                st.info(
+                    f"Sweeping {sweep_label} across {n_grid} points × "
+                    f"{n_runs_sweep} runs in the background."
+                )
+                poll_sweep_progress()
+            else:
+                st.info("Choose the sweep settings, then run the analysis when ready.")
+
+    if sweep is not None:
+        vals          = [r["val"]           for r in sweep]
+        col_probs     = [r["collapse_prob"]  for r in sweep]
+        med_onsets    = [r["median_onset"]   for r in sweep]
+        # Sensitivity Chart 1: Collapse Probability
+        st.markdown("### Collapse Probability vs Parameter Value")
+        st.caption("Each point is the fraction of runs that collapsed at that parameter value.")
+        fig_s1, ax_s1 = plt.subplots(figsize=(10, 4))
+        ax_s1.plot(vals, col_probs, marker="o", linewidth=2, markersize=6, color="crimson")
+        ax_s1.fill_between(vals, col_probs, alpha=0.12, color="crimson")
+        current_val = {"α": alpha_base, "γ": gamma, "k": k,
+                       "H_max": H_max, "H_min": H_min}[sp["key"]]
+        ax_s1.axvline(current_val, linestyle="--", color="steelblue", linewidth=1.2,
                       label=f"Current value: {current_val:.3f}")
-        ax_s2.set_xlabel(sweep_label)
-        ax_s2.set_ylabel("Median collapse tick (t)")
-        ax_s2.set_title(f"Median Collapse Onset vs {sweep_label}")
-        ax_s2.legend(fontsize=8)
-        ax_s2.grid(True, alpha=0.3)
-        st.pyplot(fig_s2)
+        ax_s1.set_ylim(0, 1.05)
+        ax_s1.set_xlabel(sweep_label)
+        ax_s1.set_ylabel("Collapse Probability")
+        ax_s1.set_title(f"Collapse Probability vs {sweep_label}")
+        ax_s1.legend(fontsize=8)
+        ax_s1.grid(True, alpha=0.3)
+        render_figure(fig_s1)
 
-    # Sensitivity Chart 3: Survival Curve Family
-    st.markdown("### Survival Curve Family")
-    st.caption("One curve per grid point, colored from low (dark) to high (bright) parameter value.")
-    cmap    = plt.cm.RdYlGn
-    t_range = np.arange(T)
-    fig_s3, ax_s3 = plt.subplots(figsize=(10, 4))
-    for i, r in enumerate(sweep):
-        color = cmap(i / max(len(sweep) - 1, 1))
-        ax_s3.plot(t_range, r["survival"], color=color, linewidth=1.4, alpha=0.85)
-    sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=sp["min"], vmax=sp["max"]))
-    sm.set_array([])
-    fig_s3.colorbar(sm, ax=ax_s3, label=sweep_label)
-    ax_s3.set_ylim(0, 1.05)
-    ax_s3.set_xlabel("Time (t)")
-    ax_s3.set_ylabel("Fraction surviving")
-    ax_s3.set_title(f"Survival Curves — {sweep_label} sweep")
-    ax_s3.grid(True, alpha=0.3)
-    st.pyplot(fig_s3)
+        # Sensitivity Chart 2: Median Onset
+        valid_onset_pairs = [(v, o) for v, o in zip(vals, med_onsets) if o is not None]
+        if valid_onset_pairs:
+            st.markdown("### Median Collapse Onset vs Parameter Value")
+            st.caption("Later is more resilient. Missing points indicate no collapses at that value.")
+            ov, oo = zip(*valid_onset_pairs)
+            fig_s2, ax_s2 = plt.subplots(figsize=(10, 3.5))
+            ax_s2.plot(ov, oo, marker="s", linewidth=2, markersize=6, color="darkorange")
+            ax_s2.axvline(current_val, linestyle="--", color="steelblue", linewidth=1.2,
+                          label=f"Current value: {current_val:.3f}")
+            ax_s2.set_xlabel(sweep_label)
+            ax_s2.set_ylabel("Median collapse tick (t)")
+            ax_s2.set_title(f"Median Collapse Onset vs {sweep_label}")
+            ax_s2.legend(fontsize=8)
+            ax_s2.grid(True, alpha=0.3)
+            render_figure(fig_s2)
 
-    # Tipping point callout
-    tipping = next(
-        (vals[i] for i in range(len(vals) - 1)
-         if col_probs[i] < 0.5 <= col_probs[i + 1] or col_probs[i] >= 0.5 > col_probs[i + 1]),
-        None,
-    )
-    if tipping is not None:
-        st.info(f"**Tipping point detected near {sweep_label} ≈ {tipping:.3f}** — "
-                f"collapse probability crosses 50 % around this value under the current scenario.")
+        # Sensitivity Chart 3: Survival Curve Family
+        st.markdown("### Survival Curve Family")
+        st.caption("One curve per grid point, colored from low (dark) to high (bright) parameter value.")
+        cmap = plt.cm.RdYlGn
+        t_range = np.arange(T)
+        fig_s3, ax_s3 = plt.subplots(figsize=(10, 4))
+        for i, result in enumerate(sweep):
+            color = cmap(i / max(len(sweep) - 1, 1))
+            ax_s3.plot(t_range, result["survival"], color=color, linewidth=1.4, alpha=0.85)
+        sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=sp["min"], vmax=sp["max"]))
+        sm.set_array([])
+        fig_s3.colorbar(sm, ax=ax_s3, label=sweep_label)
+        ax_s3.set_ylim(0, 1.05)
+        ax_s3.set_xlabel("Time (t)")
+        ax_s3.set_ylabel("Fraction surviving")
+        ax_s3.set_title(f"Survival Curves — {sweep_label} sweep")
+        ax_s3.grid(True, alpha=0.3)
+        render_figure(fig_s3)
+
+        # Tipping point callout
+        tipping = next(
+            (vals[i] for i in range(len(vals) - 1)
+             if col_probs[i] < 0.5 <= col_probs[i + 1] or col_probs[i] >= 0.5 > col_probs[i + 1]),
+            None,
+        )
+        if tipping is not None:
+            st.info(f"**Tipping point detected near {sweep_label} ≈ {tipping:.3f}** — "
+                    f"collapse probability crosses 50 % around this value under the current scenario.")
 
 
 # ── Tab 5: Model Reference ────────────────────────────────────────────────────

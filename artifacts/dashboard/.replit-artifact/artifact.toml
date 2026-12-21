@@ -11,19 +11,36 @@ version = "1.0.0"
 
 [[services]]
 name = "web"
-paths = [ "/" ]
+paths = ["/simulator"]
 localPort = 23183
 
 [services.development]
-run = "streamlit run /home/runner/workspace/artifacts/dashboard/main.py --server.port 23183 --server.headless true --server.address 0.0.0.0"
+run = "streamlit run /home/runner/workspace/artifacts/dashboard/main.py --server.port 23183 --server.headless true --server.address 0.0.0.0 --server.baseUrlPath simulator"
 
 [services.production]
 
 [services.production.run]
-args = ["streamlit", "run", "/home/runner/workspace/artifacts/dashboard/main.py", "--server.port", "23183", "--server.headless", "true", "--server.address", "0.0.0.0"]
+args = ["streamlit", "run", "/home/runner/workspace/artifacts/dashboard/main.py", "--server.port", "23183", "--server.headless", "true", "--server.address", "0.0.0.0", "--server.baseUrlPath", "simulator"]
 
 [services.production.run.env]
 PORT = "23183"
+BASE_PATH = "/simulator"
 
 [services.env]
 PORT = "23183"
+BASE_PATH = "/simulator"
+
+[[services]]
+name = "landing"
+paths = ["/"]
+localPort = 23184
+
+[services.development]
+run = "python -m http.server $PORT --bind 0.0.0.0 --directory public-site"
+
+[services.production]
+serve = "static"
+publicDir = "artifacts/dashboard/public-site"
+
+[services.env]
+PORT = "23184"

@@ -1,0 +1,19 @@
+# AEDRON–ATHERA
+
+> AEDRON–ATHERA is a computational research platform for exploring how organizational entropy, identity, fatigue, resilience, and adaptation interact under environmental pressure.
+
+Use the public research guide as the authoritative description of the platform and its model. The simulator supports hypothesis exploration; it is not a validated forecasting tool.
+
+## Public resources
+
+- [Research guide](https://ATHERA-AEDRON.replit.app/): Overview of the research frame, system regimes, experimental methods, suggested experiments, model variables, diagnostics, hysteresis, and interpretation limits.
+- [Model reference](https://ATHERA-AEDRON.replit.app/#reference): State-variable definitions and key diagnostic measures within the research guide.
+- [Interactive simulator](https://ATHERA-AEDRON.replit.app/simulator/): Public simulator for adjusting model parameters, comparing environmental scenarios, running Monte Carlo experiments, and exploring sensitivity.
+
+## Research scope
+
+The model treats organizations as dynamic systems. It explores relationships among entropy, coherence and identity, environmental pressure, fatigue, adaptive capacity, structural resilience, and recovery. The guide describes five modeled regimes—stable, adaptive, critical, fracturing, and collapsed—and offers nine experiment prompts, including structural-resilience comparisons, scenario tests, Monte Carlo runs, and sensitivity sweeps.
+
+## Limitations
+
+The platform is version 0.6 and is a research prototype for hypothesis exploration and model refinement. Its outputs do not predict the future of any specific organization and should not be treated as empirical findings. Empirical calibration and validation are required before using model outputs to make claims about real organizations.
